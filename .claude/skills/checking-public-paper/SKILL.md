@@ -6,11 +6,12 @@ description: >-
   only when the user explicitly asks to run, resume, stop or audit a Public Paper
   checking run for their account. Do not use for developing the publicpaper
   server code in this repository, or for reviewing a single paper by hand.
+  Works from Claude Code, and from hosted agents (ChatGPT Dots, hosted Codex).
 metadata:
   owner: drdedge
-  version: "0.1.0"
+  version: "0.4.0"
   risk: "L4"
-  last-reviewed: "2026-12-29"
+  last-reviewed: "2026-12-30"
 ---
 
 # checking-public-paper
@@ -30,8 +31,13 @@ If there is no token: `python3 auth.py start`, have the user approve the code,
 then `python3 auth.py poll` (saves it chmod 600).
 
 ## Step 1 - route
+**Which runtime?** In Claude Code with parallel subagents, use the runbook. In
+ChatGPT Dots or hosted Codex, use hosted mode instead: its limits are stricter
+and `coordinator.py` enforces them. Never mix the two on one account at once.
+
 | Task | Read |
 |---|---|
+| Any run from ChatGPT Dots or hosted Codex | references/hosted-mode.md |
 | Start or resume a run, progress updates, stop | references/runbook.md |
 | What went wrong before and what the guards catch | references/lessons.md |
 

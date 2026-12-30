@@ -22,5 +22,9 @@
   {
     "query": "add a database migration",
     "should_trigger": false
+  },
+  {
+    "query": "run a Public Paper checking window from my Dot workers",
+    "should_trigger": true
   }
 ]

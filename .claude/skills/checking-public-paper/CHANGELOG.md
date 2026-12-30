@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0 - 2026-12-30
+- Hosted mode for ChatGPT Dots and hosted Codex: `coordinator.py` and `references/hosted-mode.md`. One lead, one outstanding assignment, one POST each, run lock, ledger and drain. The Claude Code workflow is unchanged.
+- `w.py` sends once and writes a result file when `PP_SINGLE_POST=1`; without it, behaviour is as before.
+- Tested offline against a fake API only. Not yet run on Dots or Codex, so no rate is claimed.
+
 ## 0.3.0 - 2026-12-30
 - The helper releases a reference as repeatedly uncheckable only after the same text was released twice.
 - Stata "P>|z|" and "P > z" headers count as a z test.
