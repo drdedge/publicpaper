@@ -1,6 +1,7 @@
 # Runbook
 
-All commands run in the working directory.
+All commands run in the working directory. This is the Claude Code workflow; hosted
+agents follow `hosted-mode.md`.
 
 ## Start
 1. `GET /api/me` and `/api/me/leases` (`python3 pp.py GET /api/me`). Release stale leases.

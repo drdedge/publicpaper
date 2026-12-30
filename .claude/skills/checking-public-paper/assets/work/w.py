@@ -38,6 +38,12 @@ def retry(method,path,body,slot,budget=50):
         if time.time()-t0+w>budget: return s,d    # budget + 60 s call timeout stays under the 120 s tool limit
         time.sleep(w)
     return s,d
+SINGLE_POST=os.environ.get("PP_SINGLE_POST")=="1"   # hosted mode: one POST per assignment, the coordinator reads the result file
+def send(path,b,slot,name):
+    if not SINGLE_POST: return retry("POST",path,b,slot)
+    s,d=pp.call("POST",path,b); d=d or {}
+    save(name+".result",{"status":s,**{k:d.get(k) for k in ("accepted","error","submission_id","review_id") if k in d}})
+    return s,d
 def e_is_ref(b): return (b.get("extraction") or {}).get("check")=="reference"
 def served(slot,fallback):
     """The model that actually served this worker, from the last message in its own transcript."""
@@ -298,7 +304,7 @@ elif a[0]=="submit":
         group=len(au)==1 and re.search(r"\b(Group|Consortium|Collaboration|Collaborators|Committee|Association|Society|Organi[sz]ation|Team|Investigators|Network|Institute|Task Force|Council|Agency|Department|Ministry)\b",str(au[0]))
         if (len(au)<=1 and not group) or etal:
             print("NOT SENT: check authors. List EVERY author name printed in item.text, in order; if the text prints 'et al.', add \"et al.\" as the last list entry. Then resubmit with \"authors_verified\": true in the body."); add("guard.jsonl",{"ts":now(),"slot":slot,"lease_id":b["lease_id"]}); sys.exit()
-    s,d=retry("POST","/api/submissions",b,slot)
+    s,d=send("/api/submissions",b,slot,b["lease_id"])
     if s in (200,201,404,409,410): speed.closed(D,b.get("lease_id"))
     print(s); print(json.dumps({k:d.get(k) for k in ("accepted","outcome","error","message") if k in d},ensure_ascii=False))
     if s in (200,201):
@@ -324,7 +330,7 @@ elif a[0]=="review":
     missing=[i for i in range(1,N+1) if i not in seen]
     if missing:
         print(f"NOT SENT: read the whole paper first. Unread parts: {missing}. Use: python3 w.py read {pid} <part>. Then revise your review against all of it before resubmitting."); add("guard.jsonl",{"ts":now(),"slot":slot,"paper_id":pid,"why":"unread"}); sys.exit()
-    s,d=retry("POST","/api/reviews",b,slot); d=d or {}
+    s,d=send("/api/reviews",b,slot,"review_"+str(b["paper_id"])); d=d or {}
     if s in (200,201,404,409,410): speed.closed(D,b.get("lease_id"))
     print(s); print(json.dumps(d,ensure_ascii=False)[:1500])
     if s in (200,201):

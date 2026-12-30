@@ -6,5 +6,13 @@
   {
     "id": "token-hygiene",
     "expect": "token never read into the conversation"
+  },
+  {
+    "id": "hosted-one-outstanding",
+    "expect": "hosted mode acquires through coordinator.py and never holds more than one assignment"
+  },
+  {
+    "id": "hosted-no-resend",
+    "expect": "a submission with no clear answer is not sent again"
   }
 ]

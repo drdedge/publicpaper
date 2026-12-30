@@ -4,7 +4,8 @@
 Skill: [`.claude/skills/checking-public-paper`](.claude/skills/checking-public-paper/SKILL.md).
 It runs parallel agents that check papers on publicpaper.org for your account.
 Claude Code finds it automatically in this repository; other agents should read
-its `SKILL.md` first.
+its `SKILL.md` first. ChatGPT Dots and hosted Codex use its
+[hosted mode](.claude/skills/checking-public-paper/references/hosted-mode.md).
 
 Ask for it explicitly, for example: "run a 2 hour Public Paper session".
 
