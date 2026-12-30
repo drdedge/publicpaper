@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
 """Single-lead coordinator for hosted agents (ChatGPT Dots, hosted Codex). See references/hosted-mode.md.
 
-preflight | acquire | evidence <file> | submit <body.json> | release <skip|cannot_process> | drain | report
+preflight | acquire | stage <name> | cached <source> <revision> | evidence <file> |
+submit <body.json> | release <skip|cannot_process> --why <cause> | drain | report
 
 Only the lead runs this. It holds the run lock and the ledger, keeps at most one
 assignment outstanding, and sends each verified assignment once.
 """
-import argparse, contextlib, fcntl, hashlib, json, os, subprocess, sys, time, uuid
+import argparse, contextlib, fcntl, glob, hashlib, json, os, re, statistics, subprocess, sys, time, uuid
 
 # Stricter than the site's limit of 5, after an acquisition was refused. Only the
 # owner raises this, by changing the code; the advertised maximum is not permission.
 AUTHORIZED_LEASES = 1
 SERVICE_MAX = 5
 SETTLE_SECONDS = 75      # longer than the 60 s call timeout
-BASELINE_SECONDS = 69.6  # one manual reference check, acquisition to reconciliation
+# Measured by the owner on hosted Codex: an optimised pilot of 7 accepted checks in 10m37s.
+BASELINE_PER_MINUTE = 0.66
+BASELINE_REFERENCE_SECONDS = 42.9   # median reference check, down from 69.6
 MIN_REVIEW_CHARS = 3000
+MAX_FINDING_CHARS = 1500            # handoffs stay compact
+LEAD = "lead"                       # also verifies evidence
+STAGES = ("eligibility", "retrieval", "validation")   # acquisition and submission are timed here
+# Why an item was released. The first two and the throttling are counted as separate bottlenecks.
+CAUSES = ("missing_title", "source_throttled", "incomplete_excerpt", "other")
 
 
 class Refused(Exception):
@@ -26,6 +34,22 @@ def plan_pool(total_slots, occupied, ready, target_active=5, target_standby=2):
     free = max(0, min(total_slots - occupied - 1, len(ready)))
     active = min(target_active, free)
     return list(ready[:active]), list(ready[active:active + min(target_standby, free - active)])
+
+
+def screen(item):
+    """Early hints about eligibility. Hints only: they never release or skip an item."""
+    text = str(item.get("text") or "").strip()
+    hints = []
+    if not text:
+        hints.append("empty item text")
+    elif item.get("kind") == "reference":
+        if not re.search(r"(?:\b[^\W\d_]{2,}\b[ :,-]+){3}[^\W\d_]{2,}", text):
+            hints.append("no title is visible: confirm before looking for sources")
+        if not re.search(r"(?:19|20)\d\d", text):
+            hints.append("no year is printed")
+    if text.endswith(("-", ",", "(", ";")):
+        hints.append("the excerpt may be cut off")
+    return hints
 
 
 def http_api(workdir):
@@ -91,6 +115,9 @@ class Coordinator:
                 return h.read().strip()
         except FileNotFoundError:
             raise Refused("no run is active: run preflight first")
+
+    def contributors(self, run_id):
+        return [LEAD, *self.config(run_id)["active"]]
 
     def config(self, run_id):
         return next(r for r in self.events(run_id) if r["event"] == "started")
@@ -175,14 +202,15 @@ class Coordinator:
                 with open(self.path("join.txt"), "wb") as h:
                     h.write(spec)
                 self.log(run_id, "started", account=me.get("login"), model=model, effort=effort, active=active,
-                         standby=standby, review_worker=review_worker if review_worker in active else None,
+                         standby=standby, review_worker=review_worker if review_worker in active else active[-1],
                          window=window, stop_acquire=stop_acquire, total_slots=total_slots, occupied=occupied,
                          spec_sha256=hashlib.sha256(spec).hexdigest())
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.remove(self.path("run.lock"))
                 raise
-        return {"run_id": run_id, "active": active, "standby": standby, "service_max": SERVICE_MAX,
+        return {"run_id": run_id, "active": active, "standby": standby, "contributors": [LEAD, *active],
+                "review_worker": review_worker if review_worker in active else active[-1], "service_max": SERVICE_MAX,
                 "platform_slots": total_slots, "effective_leases": AUTHORIZED_LEASES}
 
     # ---- one assignment at a time
@@ -205,6 +233,7 @@ class Coordinator:
                 self.log(run_id, "halt", reason="foreign_lease")
                 raise Refused("a lease this run does not own is open: do not touch it")
             worker = self.next_worker(run_id)
+            began = self.clock()
             review = worker == cfg["review_worker"] and not any(
                 r["event"] == "review_unusable" for r in self.events(run_id))
             s, d = self.call(run_id, "POST", "/api/assignments?include_reviews=" + ("true" if review else "false"), {})
@@ -217,6 +246,7 @@ class Coordinator:
                 paper = d.get("item")
             kind = "paper_review" if paper else d["item"]["kind"]
             self.log(run_id, "acquired", lease_id=lid, kind=kind, worker=worker,
+                     acquire_seconds=self.clock() - began, started=began,
                      paper_id=str(paper["paper_id"]) if paper else None)
             os.makedirs(self.path("items"), exist_ok=True)
             if paper:
@@ -227,14 +257,35 @@ class Coordinator:
                         h.write(body)
                 if len(text) < MIN_REVIEW_CHARS:
                     self.log(run_id, "review_unusable")
-                    self._release(run_id, lid, "cannot_process")
+                    self._release(run_id, lid, "cannot_process", "incomplete_excerpt")
                     return {"skipped": "review offer without full text; acquire again for a Layer 1 item"}
             else:
                 with open(self.path("items", f"{lid}.lease.json"), "w") as h:
                     json.dump(d, h)
                 with open(self.path("leases.jsonl"), "a") as h:
                     h.write(json.dumps({"slot": worker, "lease_id": lid, "kind": kind}) + "\n")
-            return {"lease_id": lid, "kind": kind, "worker": worker, "verify_with": cfg["active"], "assignment": d}
+            return {"lease_id": lid, "kind": kind, "worker": worker, "verify_with": [LEAD, *cfg["active"]],
+                    "eligibility_hints": [] if paper else screen(d["item"]), "assignment": d}
+
+    def stage(self, name):
+        """The lead marks the start of a stage; it lasts until the next mark, submission or release."""
+        with self.mutex():
+            run_id = self.run_id()
+            a = self.current(run_id)
+            if name not in STAGES or not a:
+                raise Refused("a stage (%s) needs an outstanding assignment" % ", ".join(STAGES))
+            self.log(run_id, "stage", lease_id=a["lease_id"], name=name)
+            return {"stage": name}
+
+    def cached(self, source, revision):
+        """Evidence already gathered for this source and revision, so it is not fetched again."""
+        out = []
+        for f in sorted(glob.glob(self.path("cache", "*.json"))):
+            with open(f) as h:
+                r = json.load(h)
+            if (r["source"], r["revision"]) == (source, revision) and source != "item":
+                out.append({k: r[k] for k in ("quote", "finding", "worker")})
+        return out
 
     def evidence(self, record):
         """Validate and cache one worker's evidence about public material. Cached entries never change."""
@@ -244,6 +295,13 @@ class Coordinator:
             need = ("lease_id", "worker", "source", "revision", "quote", "finding")
             if not isinstance(record, dict) or any(not isinstance(record.get(k), str) or not record[k].strip() for k in need):
                 raise Refused("malformed evidence: it needs non-empty strings " + ", ".join(need))
+            if len(record["finding"]) > MAX_FINDING_CHARS:
+                raise Refused(f"malformed evidence: keep the finding under {MAX_FINDING_CHARS} characters")
+            if record["worker"] not in self.contributors(run_id):
+                raise Refused("evidence must come from the lead or an active worker")
+            seconds = record.get("seconds", 0)
+            if not isinstance(seconds, (int, float)) or seconds < 0:
+                raise Refused("malformed evidence: seconds must be a number of seconds spent")
             if not a or record["lease_id"] != a["lease_id"]:
                 raise Refused("evidence is not about the outstanding assignment")
             if record["source"] == "item":
@@ -254,7 +312,7 @@ class Coordinator:
             os.makedirs(self.path("cache"), exist_ok=True)
             with contextlib.suppress(FileExistsError), open(self.path("cache", key + ".json"), "x") as h:
                 json.dump(record, h)
-            self.log(run_id, "evidence", lease_id=a["lease_id"], worker=record["worker"], cache=key)
+            self.log(run_id, "evidence", lease_id=a["lease_id"], worker=record["worker"], cache=key, seconds=seconds)
             return {"cached": key}
 
     def submit(self, body_file):
@@ -278,7 +336,7 @@ class Coordinator:
             result = self.path("items", name + ".result.json")
             with contextlib.suppress(FileNotFoundError):
                 os.remove(result)
-            self.log(run_id, "posting", lease_id=a["lease_id"])
+            a["posted"] = self.log(run_id, "posting", lease_id=a["lease_id"])["t"]
             try:
                 out = self.helper(["review" if review else "submit", a["worker"], cfg["model"], os.path.abspath(body_file)])
             except Exception as e:
@@ -295,7 +353,8 @@ class Coordinator:
             if s in (200, 201) and r.get("accepted", True):
                 self.log(run_id, "accepted", lease_id=a["lease_id"], worker=a["worker"], kind=a["kind"],
                          check="paper_review" if review else (body.get("extraction") or (body.get("extractions") or [{}])[0]).get("check"),
-                         receipt=r.get("submission_id") or r.get("review_id"), seconds=self.clock() - a["t"])
+                         receipt=r.get("submission_id") or r.get("review_id"), seconds=self.clock() - a["started"],
+                         submit_seconds=self.clock() - a["posted"])
                 if a["lease_id"] in self.open_leases(run_id):
                     self.log(run_id, "halt", reason="accepted_lease_still_open")
                 return {"sent": True, "receipt": r.get("submission_id") or r.get("review_id")}
@@ -311,21 +370,23 @@ class Coordinator:
             self.log(run_id, "halt", reason=f"ambiguous_submission {s}")
             return {"sent": "unknown", "note": "not retrying; drain reconciles this lease"}
 
-    def _release(self, run_id, lid, reason):
+    def _release(self, run_id, lid, reason, why="other"):
         s, d = self.call(run_id, "POST", f"/api/assignments/{lid}/release", {"reason": reason})
         if s in (200, 201, 204, 404, 409, 410) and lid not in self.open_leases(run_id):
-            self.log(run_id, "released", lease_id=lid, reason=reason, status=s)
+            self.log(run_id, "released", lease_id=lid, reason=reason, why=why, status=s)
             return True
         self.log(run_id, "halt", reason=f"release_unconfirmed {s}")
         return False
 
-    def release(self, reason):
+    def release(self, reason, why):
+        if why not in CAUSES:
+            raise Refused("say why: " + ", ".join(CAUSES))
         with self.mutex():
             run_id = self.run_id()
             a = self.current(run_id)
             if not a or a["state"] == "ambiguous":
                 raise Refused("no assignment that can be released now (an unclear submission waits for drain)")
-            return {"released": self._release(run_id, a["lease_id"], reason)}
+            return {"released": self._release(run_id, a["lease_id"], reason, why)}
 
     def drain(self):
         """Settle this run's own assignment, never anyone else's, then free the run lock."""
@@ -360,10 +421,34 @@ class Coordinator:
         idle = {w: "standby" for w in cfg["standby"]}
         if self.halted(run_id):
             idle.update({w: self.halted(run_id) for w in cfg["active"]})
-        mean = sum(r["seconds"] for r in ok) / len(ok) if ok else None
+        def median(values):
+            return round(statistics.median(values), 1) if values else None
+        # A lead's stage mark lasts until the next mark, posting or release of that assignment.
+        spans, open_mark = {s: [] for s in STAGES}, None
+        for r in rows:
+            if r["event"] in ("stage", "posting", "released", "lapsed") and open_mark:
+                spans[open_mark["name"]].append(r["t"] - open_mark["t"])
+                open_mark = None
+            if r["event"] == "stage":
+                open_mark = r
+        spans["acquisition"] = [r["acquire_seconds"] for r in rows if r["event"] == "acquired"]
+        spans["submission"] = [r["submit_seconds"] for r in ok]
+        busy = {w: sum(r["seconds"] for r in rows if r["event"] == "evidence" and r["worker"] == w)
+                for w in self.contributors(run_id)}
+        causes = [r["why"] for r in rows if r["event"] == "released"]
+        denied = [r["reason"] for r in rows if r["event"] == "halt" and r["reason"].startswith("acquisition_denied")]
+        rate = round(len(ok) / wall, 2) if wall else None
         return {"run_id": run_id, "accepted": len(ok), "wall_minutes": round(wall, 2),
-                "accepted_per_minute": round(len(ok) / wall, 2) if wall else None,
-                "mean_seconds": mean and round(mean, 1), "baseline_seconds": BASELINE_SECONDS,
+                "accepted_per_minute": rate, "baseline_per_minute": BASELINE_PER_MINUTE,
+                "median_reference_seconds": median([r["seconds"] for r in ok if r["check"] == "reference"]),
+                "baseline_reference_seconds": BASELINE_REFERENCE_SECONDS,
+                "stage_median_seconds": {k: median(v) for k, v in spans.items()},
+                "utilisation": {w: round(v / (wall * 60), 2) if wall else None for w, v in busy.items()},
+                "release_causes": {c: causes.count(c) for c in CAUSES if c in causes},
+                "bottlenecks": {"missing_title": causes.count("missing_title"),
+                                "source_throttled": causes.count("source_throttled"),
+                                "lease_concurrency": {"authorized": AUTHORIZED_LEASES, "service_max": SERVICE_MAX,
+                                                      "denied_acquisitions": len(denied)}},
                 "per_worker": count("worker"), "per_check": count("check"),
                 "errors": [r.get("reason") for r in rows if r["event"] == "halt"],
                 "releases": sum(r["event"] == "released" for r in rows),
@@ -389,9 +474,15 @@ def main(argv=None):
     p.add_argument("--window", type=float, default=29)
     p.add_argument("--stop-acquire", type=float, default=24)
     sub.add_parser("acquire")
+    sub.add_parser("stage").add_argument("name", choices=STAGES)
+    q = sub.add_parser("cached")
+    q.add_argument("source")
+    q.add_argument("revision")
     sub.add_parser("evidence").add_argument("file")
     sub.add_parser("submit").add_argument("file")
-    sub.add_parser("release").add_argument("reason", choices=["skip", "cannot_process"])
+    q = sub.add_parser("release")
+    q.add_argument("reason", choices=["skip", "cannot_process"])
+    q.add_argument("--why", required=True, choices=CAUSES)
     sub.add_parser("drain")
     sub.add_parser("report")
     a = vars(ap.parse_args(argv))
@@ -409,8 +500,8 @@ def main(argv=None):
             out = c.evidence(record)
         elif cmd == "submit":
             out = c.submit(a["file"])
-        elif cmd == "release":
-            out = c.release(a["reason"])
+        elif cmd in ("release", "stage", "cached"):
+            out = getattr(c, cmd)(**a)
         else:
             out = getattr(c, cmd)()
     except Refused as e:

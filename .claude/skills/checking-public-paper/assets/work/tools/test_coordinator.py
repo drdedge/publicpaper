@@ -170,6 +170,46 @@ class Hosted(unittest.TestCase):
         self.assertEqual(self.c.drain()["outstanding"], 0)
         self.assertEqual(self.fake.posts, 1)
 
+    def test_lead_is_the_fourth_contributor(self):
+        out = self.start()
+        self.assertEqual(out["contributors"], ["lead", "w1", "w2", "w3"])
+        self.assertEqual(out["review_worker"], "w3")
+        a = self.c.acquire()
+        self.assertEqual(a["verify_with"], out["contributors"])
+        self.assertNotEqual(a["worker"], "lead")
+
+    def test_screening_hints_never_release(self):
+        self.assertEqual(C.screen({"kind": "reference", "text": TEXT.replace("A title", "A much longer title here")}), [])
+        self.assertIn("no title", C.screen({"kind": "reference", "text": "Smith, A. J. 12, 3 (2020)."})[0])
+        self.assertIn("cut off", C.screen({"kind": "table", "text": "Total 4,"})[0])
+
+    def test_cache_stage_times_utilisation_and_causes(self):
+        self.start()
+        lid = self.c.acquire()["lease_id"]
+        self.c.stage("retrieval")
+        self.now += 6
+        record = {"lease_id": lid, "worker": "lead", "source": "doi:10.1/x", "revision": "1", "quote": "A title",
+                  "finding": "matches", "seconds": 3}
+        self.c.evidence(record)
+        with self.assertRaises(C.Refused):
+            self.c.evidence(dict(record, worker="stranger"))
+        with self.assertRaises(C.Refused):
+            self.c.evidence(dict(record, finding="x" * 2000))
+        self.assertEqual(self.c.cached("doi:10.1/x", "1")[0]["finding"], "matches")
+        self.assertEqual(self.c.cached("doi:10.1/x", "2"), [])
+        self.c.stage("validation")
+        self.now += 4
+        self.refused(lambda: self.c.release("skip", "too hard"), "say why")
+        self.c.release("skip", "source_throttled")
+        b = self.c.acquire()["lease_id"]
+        self.now += 50
+        self.c.submit(self.body(b))
+        r = self.c.drain()["report"]
+        self.assertEqual((r["stage_median_seconds"]["retrieval"], r["stage_median_seconds"]["validation"]), (6, 4))
+        self.assertEqual(r["utilisation"]["lead"], 0.05)
+        self.assertEqual((r["bottlenecks"]["source_throttled"], r["bottlenecks"]["missing_title"]), (1, 0))
+        self.assertEqual((r["median_reference_seconds"], r["accepted_per_minute"]), (50, 1.0))
+
     def test_failed_preflight_leaves_no_report(self):
         self.fake.me_status = 401
         self.refused(self.start, "authentication expired")
