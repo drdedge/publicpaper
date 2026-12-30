@@ -4,7 +4,8 @@ One lead agent runs `coordinator.py`. Workers check evidence and call no API.
 Do not use `w.py lease`, `stats.py` or `newrun.py` here: they retry, and release
 leases the coordinator has not tracked. No paid API credits.
 
-Contents: [Before a run](#before-a-run) · [Run](#run) · [Capacity](#capacity) · [Stops](#stops) · [Report to the owner](#report-to-the-owner)
+## Contents
+[Before a run](#before-a-run) · [Run](#run) · [Capacity](#capacity) · [Stops](#stops) · [Report to the owner](#report-to-the-owner)
 
 ## Before a run
 1. **Workspace.** Some cloud workers attach but are read-only, and rebooting has
